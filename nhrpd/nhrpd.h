@@ -472,6 +472,8 @@ void nhrp_vc_terminate(void);
 struct nhrp_vc *nhrp_vc_get(const union sockunion *src,
 			    const union sockunion *dst, int create);
 int nhrp_vc_ipsec_updown(uint32_t child_id, struct nhrp_vc *vc);
+int nhrp_vc_ipsec_replace(uint32_t old_id, uint32_t new_id,
+			  struct nhrp_vc *vc);
 void nhrp_vc_notify_add(struct nhrp_vc *vc, struct notifier_block *n, notifier_fn_t fn);
 void nhrp_vc_notify_del(struct nhrp_vc *vc, struct notifier_block *n);
 void nhrp_vc_foreach(void (*cb)(struct nhrp_vc *, void *), void *ctx);

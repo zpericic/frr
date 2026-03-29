@@ -138,10 +138,15 @@ static void vici_parse_message(struct vici_conn *vici, struct zbuf *msg,
 
 struct handle_sa_ctx {
 	struct vici_message_ctx msgctx;
-	int event;
+	int is_child_updown;
+	int is_child_rekey;
+	int in_rekey_old;
+	int event_up;
 	int child_ok;
 	int kill_ikesa;
+	int processed_at_depth4;
 	uint32_t child_uniqueid, ike_uniqueid;
+	uint32_t rekey_old_id, rekey_new_id;
 	struct {
 		union sockunion host;
 		struct blob id, cert;
@@ -160,18 +165,50 @@ static void parse_sa_message(struct vici_message_ctx *ctx,
 	switch (msgtype) {
 	case VICI_SECTION_START:
 		if (ctx->nsections == 3) {
-			/* Begin of child-sa section, reset child vars */
+			/* Start of child-rekey old/new sub-section (callback
+			 * runs before nsections++), reset child vars
+			 */
+			sactx->in_rekey_old = blob_equal(key, "old");
 			sactx->child_uniqueid = 0;
 			sactx->child_ok = 0;
+			sactx->processed_at_depth4 = 0;
 		}
 		break;
 	case VICI_SECTION_END:
-		if (ctx->nsections == 3) {
-			/* End of child-sa section, update nhrp_vc */
-			int up = sactx->child_ok || sactx->event == 1;
-			if (up) {
+		if (ctx->nsections == 4) {
+			/* End of child-rekey old/new sub-section: only
+			 * record the ids, the replacement is applied once
+			 * the whole message is parsed.  The old SA's state
+			 * string here depends on role and timing (REKEYING
+			 * on the initiator, DELETED on the responder,
+			 * REKEYED on a rekey-collision winner) and its
+			 * later destroy raises no child-updown event, so
+			 * it must not be processed as an up or a down.
+			 */
+			sactx->processed_at_depth4 = 1;
+			if (sactx->in_rekey_old)
+				sactx->rekey_old_id = sactx->child_uniqueid;
+			else
+				sactx->rekey_new_id = sactx->child_uniqueid;
+			break;
+		}
+		if (ctx->nsections == 3 && !sactx->processed_at_depth4) {
+			/* End of child-sa section (list-sa/child-updown),
+			 * update nhrp_vc.
+			 *
+			 * charon's child-updown event reports the child
+			 * state as INSTALLED even when the child goes down
+			 * with the whole IKE_SA; the authoritative up/down
+			 * indicator for this event is the top-level "up"
+			 * key, which is present only on up events.
+			 */
+			int child_up = sactx->child_ok
+				       && (!sactx->is_child_updown
+					   || sactx->event_up);
+
+			if (child_up) {
 				vc = nhrp_vc_get(&sactx->local.host,
-						 &sactx->remote.host, up);
+						 &sactx->remote.host, 1);
 				if (vc) {
 					blob2buf(&sactx->local.id, vc->local.id,
 						 sizeof(vc->local.id));
@@ -248,9 +285,11 @@ static void parse_sa_message(struct vici_message_ctx *ctx,
 			}
 			break;
 		case 'u':
-			if (blob_equal(key, "uniqueid")
-			    && blob2buf(val, buf, sizeof(buf))) {
-				if (ctx->nsections == 3)
+			if (blob_equal(key, "up") && ctx->nsections == 0) {
+				sactx->event_up = 1;
+			} else if (blob_equal(key, "uniqueid")
+				   && blob2buf(val, buf, sizeof(buf))) {
+				if (ctx->nsections >= 3)
 					sactx->child_uniqueid =
 						strtoul(buf, NULL, 0);
 				else if (ctx->nsections == 1)
@@ -259,11 +298,14 @@ static void parse_sa_message(struct vici_message_ctx *ctx,
 			}
 			break;
 		case 's':
-			if (blob_equal(key, "state") && ctx->nsections == 3) {
-				sactx->child_ok =
-					(sactx->event == 0
-					 && (blob_equal(val, "INSTALLED")
-					     || blob_equal(val, "REKEYED")));
+			if (blob_equal(key, "state") && ctx->nsections >= 3) {
+				/* REKEYED appears only in list-sa dumps
+				 * taken during a rekey overlap; the
+				 * INSTALLED replacement child is in the same
+				 * dump and the REKEYED one is destroyed
+				 * without events - tracking it would leak.
+				 */
+				sactx->child_ok = blob_equal(val, "INSTALLED");
 			}
 			break;
 		}
@@ -294,15 +336,34 @@ static void parse_cmd_response(struct vici_message_ctx *ctx,
 	}
 }
 
-static void vici_recv_sa(struct vici_conn *vici, struct zbuf *msg, int event)
+static void vici_recv_sa(struct vici_conn *vici, struct zbuf *msg,
+			 int is_child_updown, int is_child_rekey)
 {
 	char buf[32];
+	struct nhrp_vc *vc;
 	struct handle_sa_ctx ctx = {
-		.event = event,
-		.msgctx.nsections = 0
+		.msgctx.nsections = 0,
+		.is_child_updown = is_child_updown,
+		.is_child_rekey = is_child_rekey,
 	};
 
 	vici_parse_message(vici, msg, parse_sa_message, &ctx.msgctx);
+
+	if (is_child_rekey
+	    && sockunion_family(&ctx.local.host) != AF_UNSPEC
+	    && sockunion_family(&ctx.remote.host) != AF_UNSPEC) {
+		/* The event replaces the old child SA with the new one;
+		 * the old SA is destroyed later without further events.
+		 */
+		vc = nhrp_vc_get(&ctx.local.host, &ctx.remote.host, 1);
+		if (vc) {
+			blob2buf(&ctx.remote.id, vc->remote.id,
+				 sizeof(vc->remote.id));
+			ctx.kill_ikesa |= nhrp_vc_ipsec_replace(
+				ctx.rekey_old_id, ctx.rekey_new_id, vc);
+			vc->ike_uniqueid = ctx.ike_uniqueid;
+		}
+	}
 
 	if (ctx.kill_ikesa && ctx.ike_uniqueid) {
 		debugf(NHRP_DEBUG_COMMON, "VICI: Deleting IKE_SA %u",
@@ -334,12 +395,9 @@ static void vici_recv_message(struct vici_conn *vici, struct zbuf *msg)
 		if (blob_equal(&name, "list-sa")
 		    || blob_equal(&name, "child-updown")
 		    || blob_equal(&name, "child-rekey"))
-			vici_recv_sa(vici, msg, 0);
-		else if (blob_equal(&name, "child-state-installed")
-			 || blob_equal(&name, "child-state-rekeyed"))
-			vici_recv_sa(vici, msg, 1);
-		else if (blob_equal(&name, "child-state-destroying"))
-			vici_recv_sa(vici, msg, 2);
+			vici_recv_sa(vici, msg,
+				     blob_equal(&name, "child-updown"),
+				     blob_equal(&name, "child-rekey"));
 		break;
 	case VICI_CMD_RESPONSE:
 		vici_parse_message(vici, msg, parse_cmd_response, &ctx);
@@ -530,11 +588,8 @@ static void vici_reconnect(struct event *t)
 	event_add_read(master, vici_read, vici, vici->fd, &vici->t_read);
 
 	/* Send event subscriptions */
-	// vici_register_event(vici, "child-updown");
-	// vici_register_event(vici, "child-rekey");
-	vici_register_event(vici, "child-state-installed");
-	vici_register_event(vici, "child-state-rekeyed");
-	vici_register_event(vici, "child-state-destroying");
+	vici_register_event(vici, "child-updown");
+	vici_register_event(vici, "child-rekey");
 	vici_register_event(vici, "list-sa");
 	vici_submit_request(vici, "list-sas", VICI_END);
 

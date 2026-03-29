@@ -158,6 +158,69 @@ int nhrp_vc_ipsec_updown(uint32_t child_id, struct nhrp_vc *vc)
 	return abort_migration;
 }
 
+static struct child_sa *nhrp_vc_child_find(uint32_t child_id)
+{
+	struct child_sa *sa;
+	uint32_t child_hash = child_id % array_size(childlist_head);
+
+	frr_each (childlist, &childlist_head[child_hash], sa) {
+		if (sa->id == child_id)
+			return sa;
+	}
+	return NULL;
+}
+
+/* charon's child-rekey event replaces the old CHILD_SA with the new one:
+ * the old SA is destroyed afterwards without any child-updown event
+ * (child_delete_destroy_rekeyed()), and its state string at event time
+ * depends on role and timing (REKEYING on the initiator, DELETED on the
+ * responder, REKEYED on a rekey-collision winner).  Rename the tracked
+ * entry instead of cycling the VC down and up: no peer/cache/route
+ * churn, and nothing is left behind when the old SA dies silently.
+ */
+int nhrp_vc_ipsec_replace(uint32_t old_id, uint32_t new_id,
+			  struct nhrp_vc *vc)
+{
+	struct child_sa *sa_old, *sa_new;
+	int abort_migration;
+
+	if (!new_id || !old_id || old_id == new_id) {
+		if (!new_id)
+			return 0;
+		return nhrp_vc_ipsec_updown(new_id, vc);
+	}
+
+	sa_old = nhrp_vc_child_find(old_id);
+	if (!sa_old)
+		/* Old SA never tracked (list-sas resync raced the rekey,
+		 * or a chained collision-conclude event replaced it
+		 * already): plain attach of the new SA.
+		 */
+		return nhrp_vc_ipsec_updown(new_id, vc);
+
+	sa_new = nhrp_vc_child_find(new_id);
+	if (sa_new || sa_old->vc != vc) {
+		/* Both tracked (chained rekey events), or the VC changed
+		 * under the rekey: attach/restamp the new SA first so the
+		 * VC keeps a reference, then drop the old one - no
+		 * offline transition.
+		 */
+		abort_migration = nhrp_vc_ipsec_updown(new_id, vc);
+		nhrp_vc_ipsec_updown(old_id, NULL);
+		return abort_migration;
+	}
+
+	/* Rename in place: no VC detach/attach, no notifier calls */
+	childlist_del(&childlist_head[old_id % array_size(childlist_head)],
+		      sa_old);
+	sa_old->id = new_id;
+	childlist_add_tail(&childlist_head[new_id % array_size(childlist_head)],
+			   sa_old);
+	debugf(NHRP_DEBUG_COMMON, "VC: child-sa %u replaced by %u", old_id,
+	       new_id);
+	return 0;
+}
+
 void nhrp_vc_notify_add(struct nhrp_vc *vc, struct notifier_block *n,
 			notifier_fn_t action)
 {
