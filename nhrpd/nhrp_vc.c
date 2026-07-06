@@ -19,6 +19,7 @@ PREDECL_DLIST(childlist);
 
 struct child_sa {
 	uint32_t id;
+	uint32_t ike_uniqueid;
 	struct nhrp_vc *vc;
 	struct childlist_item childlist_entry;
 };
@@ -98,7 +99,8 @@ static void nhrp_vc_ipsec_reset(struct nhrp_vc *vc)
 	vc->remote.certlen = 0;
 }
 
-int nhrp_vc_ipsec_updown(uint32_t child_id, struct nhrp_vc *vc)
+int nhrp_vc_ipsec_updown(uint32_t child_id, struct nhrp_vc *vc,
+			 uint32_t ike_uniqueid)
 {
 	struct child_sa *sa = NULL, *lsa;
 	uint32_t child_hash = child_id % array_size(childlist_head);
@@ -123,6 +125,9 @@ int nhrp_vc_ipsec_updown(uint32_t child_id, struct nhrp_vc *vc)
 		};
 		childlist_add_tail(&childlist_head[child_hash], sa);
 	}
+
+	if (ike_uniqueid)
+		sa->ike_uniqueid = ike_uniqueid;
 
 	if (sa->vc == vc)
 		return 0;
@@ -179,7 +184,7 @@ static struct child_sa *nhrp_vc_child_find(uint32_t child_id)
  * churn, and nothing is left behind when the old SA dies silently.
  */
 int nhrp_vc_ipsec_replace(uint32_t old_id, uint32_t new_id,
-			  struct nhrp_vc *vc)
+			  struct nhrp_vc *vc, uint32_t ike_uniqueid)
 {
 	struct child_sa *sa_old, *sa_new;
 	int abort_migration;
@@ -187,7 +192,7 @@ int nhrp_vc_ipsec_replace(uint32_t old_id, uint32_t new_id,
 	if (!new_id || !old_id || old_id == new_id) {
 		if (!new_id)
 			return 0;
-		return nhrp_vc_ipsec_updown(new_id, vc);
+		return nhrp_vc_ipsec_updown(new_id, vc, ike_uniqueid);
 	}
 
 	sa_old = nhrp_vc_child_find(old_id);
@@ -196,7 +201,7 @@ int nhrp_vc_ipsec_replace(uint32_t old_id, uint32_t new_id,
 		 * or a chained collision-conclude event replaced it
 		 * already): plain attach of the new SA.
 		 */
-		return nhrp_vc_ipsec_updown(new_id, vc);
+		return nhrp_vc_ipsec_updown(new_id, vc, ike_uniqueid);
 
 	sa_new = nhrp_vc_child_find(new_id);
 	if (sa_new || sa_old->vc != vc) {
@@ -205,8 +210,9 @@ int nhrp_vc_ipsec_replace(uint32_t old_id, uint32_t new_id,
 		 * VC keeps a reference, then drop the old one - no
 		 * offline transition.
 		 */
-		abort_migration = nhrp_vc_ipsec_updown(new_id, vc);
-		nhrp_vc_ipsec_updown(old_id, NULL);
+		abort_migration = nhrp_vc_ipsec_updown(new_id, vc,
+						       ike_uniqueid);
+		nhrp_vc_ipsec_updown(old_id, NULL, 0);
 		return abort_migration;
 	}
 
@@ -214,11 +220,51 @@ int nhrp_vc_ipsec_replace(uint32_t old_id, uint32_t new_id,
 	childlist_del(&childlist_head[old_id % array_size(childlist_head)],
 		      sa_old);
 	sa_old->id = new_id;
+	if (ike_uniqueid)
+		sa_old->ike_uniqueid = ike_uniqueid;
 	childlist_add_tail(&childlist_head[new_id % array_size(childlist_head)],
 			   sa_old);
-	debugf(NHRP_DEBUG_COMMON, "VC: child-sa %u replaced by %u", old_id,
-	       new_id);
+	debugf(NHRP_DEBUG_COMMON, "VC: child-sa %u replaced by %u (IKE-SA %u)",
+	       old_id, new_id, sa_old->ike_uniqueid);
 	return 0;
+}
+
+void nhrp_vc_ike_down(uint32_t ike_uniqueid)
+{
+	struct child_sa *sa;
+	size_t i;
+
+	if (!ike_uniqueid)
+		return;
+
+	for (i = 0; i < array_size(childlist_head); i++) {
+		frr_each_safe (childlist, &childlist_head[i], sa) {
+			if (sa->ike_uniqueid != ike_uniqueid)
+				continue;
+			if (sa->vc && sa->vc->ike_uniqueid == ike_uniqueid)
+				sa->vc->ike_uniqueid = 0;
+			nhrp_vc_ipsec_updown(sa->id, NULL, 0);
+		}
+	}
+}
+
+void nhrp_vc_ike_rekey(uint32_t old_uniqueid, uint32_t new_uniqueid)
+{
+	struct child_sa *sa;
+	size_t i;
+
+	if (!old_uniqueid || !new_uniqueid || old_uniqueid == new_uniqueid)
+		return;
+
+	for (i = 0; i < array_size(childlist_head); i++) {
+		frr_each (childlist, &childlist_head[i], sa) {
+			if (sa->ike_uniqueid != old_uniqueid)
+				continue;
+			sa->ike_uniqueid = new_uniqueid;
+			if (sa->vc && sa->vc->ike_uniqueid == old_uniqueid)
+				sa->vc->ike_uniqueid = new_uniqueid;
+		}
+	}
 }
 
 void nhrp_vc_notify_add(struct nhrp_vc *vc, struct notifier_block *n,
@@ -269,7 +315,7 @@ void nhrp_vc_reset(void)
 
 	for (i = 0; i < array_size(childlist_head); i++) {
 		frr_each_safe (childlist, &childlist_head[i], sa)
-			nhrp_vc_ipsec_updown(sa->id, 0);
+			nhrp_vc_ipsec_updown(sa->id, NULL, 0);
 	}
 }
 
