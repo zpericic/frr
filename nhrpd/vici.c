@@ -537,6 +537,8 @@ static void vici_reconnect(struct event *t)
 	vici_register_event(vici, "child-state-destroying");
 	vici_register_event(vici, "list-sa");
 	vici_submit_request(vici, "list-sas", VICI_END);
+
+	nhrp_nhs_vici_connected();
 }
 
 static struct vici_conn vici_connection;

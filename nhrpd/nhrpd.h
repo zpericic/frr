@@ -413,6 +413,7 @@ void nhrp_nhs_foreach(struct interface *ifp, afi_t afi,
 		      void (*cb)(struct nhrp_nhs *, struct nhrp_registration *,
 				 void *),
 		      void *ctx);
+void nhrp_nhs_vici_connected(void);
 void nhrp_nhs_interface_del(struct interface *ifp);
 
 int nhrp_multicast_add(struct interface *ifp, afi_t afi, union sockunion *nbma_addr,

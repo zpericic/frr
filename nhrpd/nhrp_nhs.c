@@ -504,6 +504,46 @@ void nhrp_nhs_foreach(struct interface *ifp, afi_t afi,
 	}
 }
 
+void nhrp_nhs_vici_connected(void)
+{
+	struct vrf *vrf = vrf_lookup_by_id(VRF_DEFAULT);
+	struct interface *ifp;
+	struct nhrp_interface *nifp;
+	struct nhrp_registration *r;
+	struct nhrp_nhs *nhs;
+	afi_t afi;
+
+	FOR_ALL_INTERFACES (vrf, ifp) {
+		nifp = ifp->info;
+		if (!nifp || !nifp->ipsec_profile)
+			continue;
+		for (afi = 0; afi < AFI_MAX; afi++) {
+			frr_each (nhrp_nhslist, &nifp->afi[afi].nhslist_head,
+				  nhs) {
+				frr_each (nhrp_reglist, &nhs->reglist_head,
+					  r) {
+					/* IPsec connection requests submitted
+					 * while the VICI socket was down never
+					 * reached charon; drop the stale
+					 * request state and retry the
+					 * registration over the live
+					 * connection.
+					 */
+					if (r->peer)
+						r->peer->requested =
+							r->peer->fallback_requested =
+								0;
+					event_cancel(&r->t_register);
+					event_add_timer_msec(master,
+							     nhrp_reg_send_req,
+							     r, 10,
+							     &r->t_register);
+				}
+			}
+		}
+	}
+}
+
 int nhrp_nhs_match_ip(union sockunion *in_ip, struct nhrp_interface *nifp)
 {
 	int i;
