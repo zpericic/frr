@@ -377,9 +377,9 @@ netlink_gre_set_msg_encoder(struct zebra_dplane_ctx *ctx, void *buf,
 	if (!nl_attr_put16(&req->n, buflen, IFLA_GRE_OFLAGS, gre_info->oflags))
 		return 0;
 
-	if (!nl_attr_put32(&req->n, buflen, IFLA_GRE_IKEY, gre_info->ikey))
+	if (!nl_attr_put32(&req->n, buflen, IFLA_GRE_IKEY, htonl(gre_info->ikey)))
 		return 0;
-	if (!nl_attr_put32(&req->n, buflen, IFLA_GRE_OKEY, gre_info->okey))
+	if (!nl_attr_put32(&req->n, buflen, IFLA_GRE_OKEY, htonl(gre_info->okey)))
 		return 0;
 
 	if (!nl_attr_put8(&req->n, buflen, IFLA_GRE_TTL, gre_info->ttl))
@@ -481,9 +481,9 @@ static int netlink_extract_gre_info(struct rtattr *link_data, struct zebra_l2inf
 				   gre_info->ifindex_link);
 	}
 	if (attr[IFLA_GRE_IKEY])
-		gre_info->ikey = *(uint32_t *)RTA_DATA(attr[IFLA_GRE_IKEY]);
+		gre_info->ikey = ntohl(*(uint32_t *)RTA_DATA(attr[IFLA_GRE_IKEY]));
 	if (attr[IFLA_GRE_OKEY])
-		gre_info->okey = *(uint32_t *)RTA_DATA(attr[IFLA_GRE_OKEY]);
+		gre_info->okey = ntohl(*(uint32_t *)RTA_DATA(attr[IFLA_GRE_OKEY]));
 	if (attr[IFLA_GRE_IFLAGS])
 		gre_info->iflags = *(uint16_t *)RTA_DATA(attr[IFLA_GRE_IFLAGS]);
 	if (attr[IFLA_GRE_OFLAGS])
