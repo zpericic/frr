@@ -106,29 +106,10 @@ static void evmgr_write(struct event *t)
 	}
 }
 
-static void evmgr_hexdump(struct zbuf *zb, const uint8_t *val, size_t vallen)
-{
-	static const char xd[] = "0123456789abcdef";
-	size_t i;
-	char *ptr;
-
-	ptr = zbuf_pushn(zb, 2 * vallen);
-	if (!ptr)
-		return;
-
-	for (i = 0; i < vallen; i++) {
-		uint8_t b = val[i];
-		*(ptr++) = xd[b >> 4];
-		*(ptr++) = xd[b & 0xf];
-	}
-}
-
 static void evmgr_put(struct zbuf *zb, const char *fmt, ...)
 {
 	const char *pos, *nxt, *str;
-	const uint8_t *bin;
 	const union sockunion *su;
-	int len;
 	va_list va;
 
 	va_start(va, fmt);
@@ -154,11 +135,6 @@ static void evmgr_put(struct zbuf *zb, const char *fmt, ...)
 				zb->tail += strlen((char *)zb->tail);
 			else
 				zbuf_set_werror(zb);
-			break;
-		case 'H':
-			bin = va_arg(va, const uint8_t *);
-			len = va_arg(va, int);
-			evmgr_hexdump(zb, bin, len);
 			break;
 		}
 	}
@@ -247,8 +223,7 @@ void evmgr_notify(const char *name, struct nhrp_cache *c,
 	debugf(NHRP_DEBUG_EVENT, "evmgr: sending event %s", name);
 
 	vc = c->new.peer ? c->new.peer->vc : NULL;
-	zb = zbuf_alloc(
-		1024 + (vc ? (vc->local.certlen + vc->remote.certlen) * 2 : 0));
+	zb = zbuf_alloc(1024);
 
 	if (cb) {
 		nhrp_reqid_free(&nhrp_event_reqid, &c->eventid);
@@ -272,14 +247,10 @@ void evmgr_notify(const char *name, struct nhrp_cache *c,
 		evmgr_put(zb,
 			  "vc_initiated=%s\n"
 			  "local_nbma=%U\n"
-			  "local_cert=%H\n"
 			  "remote_addr=%U\n"
-			  "remote_nbma=%U\n"
-			  "remote_cert=%H\n",
+			  "remote_nbma=%U\n",
 			  c->new.peer->requested ? "yes" : "no",
-			  &vc->local.nbma, vc->local.cert, vc->local.certlen,
-			  &c->remote_addr, &vc->remote.nbma, vc->remote.cert,
-			  vc->remote.certlen);
+			  &vc->local.nbma, &c->remote_addr, &vc->remote.nbma);
 	}
 
 	evmgr_submit(evmgr, zb);
