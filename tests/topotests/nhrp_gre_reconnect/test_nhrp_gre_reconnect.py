@@ -338,6 +338,68 @@ def _assert_detached(log, nbma, problems):
     assert detached, "nhrpd did not detach peer {} while shutting down".format(nbma)
 
 
+def _read_file(path):
+    """Content of the file, "" if it does not exist."""
+    if not os.path.exists(path):
+        return ""
+    with open(path, errors="replace") as f:
+        return f.read()
+
+
+def _stop_evmgr(listener):
+    """Take the event socket out of nhrpd on r2 and stop the stand-in."""
+    tgen = get_topogen()
+
+    tgen.gears["r2"].vtysh_cmd(
+        "configure terminal\nno nhrp event socket", daemon="nhrpd"
+    )
+    listener.terminate()
+    listener.wait()
+    tgen.net["r2"].cmd("rm -f {}".format(EVMGR_SOCKET))
+
+
+def _start_evmgr(events, hold=None):
+    """Start evmgr_listener.py on r2 and make nhrpd connect to it.
+
+    events and hold are its OUTPUT and HOLD files, see evmgr_listener.py.
+    """
+    tgen = get_topogen()
+
+    def _socket_exists():
+        out = tgen.net["r2"].cmd(
+            "test -S {} && echo yes || echo no".format(EVMGR_SOCKET)
+        )
+        return "yes" in out
+
+    if os.path.exists(events):
+        os.unlink(events)
+    args = ["python3", os.path.join(CWD, "evmgr_listener.py"), EVMGR_SOCKET, events]
+    if hold:
+        with open(hold, "w"):
+            pass
+        args.append(hold)
+
+    listener = tgen.net["r2"].popen(args)
+    try:
+        _, result = topotest.run_and_expect(_socket_exists, True, count=30, wait=0.5)
+        assert result, "the event manager stand-in did not create its socket"
+
+        tgen.gears["r2"].vtysh_cmd(
+            "configure terminal\nnhrp event socket {}".format(EVMGR_SOCKET),
+            daemon="nhrpd",
+        )
+
+        _, result = topotest.run_and_expect(
+            lambda: "connected" in _read_file(events), True, count=30, wait=0.5
+        )
+        assert result, "nhrpd on r2 did not connect to the event socket"
+    except Exception:
+        _stop_evmgr(listener)
+        raise
+
+    return listener
+
+
 def setup_module(mod):
     logger.info("NHRP GRE Reconnect Topology:\n%s", TOPOLOGY)
     result = required_linux_kernel_version("4.18")
@@ -853,57 +915,125 @@ def test_nhrp_restart_hub_pending_binding():
 
     r2 = tgen.gears["r2"]
     events = os.path.join(tgen.logdir, "r2", "nhrp-evmgr-events.txt")
-    if os.path.exists(events):
-        os.unlink(events)
 
-    def _events_have(text):
-        if not os.path.exists(events):
-            return False
-        with open(events, errors="replace") as f:
-            return text in f.read()
-
-    def _socket_exists():
-        out = tgen.net["r2"].cmd(
-            "test -S {} && echo yes || echo no".format(EVMGR_SOCKET)
-        )
-        return "yes" in out
-
-    listener = tgen.net["r2"].popen(
-        ["python3", os.path.join(CWD, "evmgr_listener.py"), EVMGR_SOCKET, events]
-    )
+    listener = _start_evmgr(events)
     try:
-        _, result = topotest.run_and_expect(_socket_exists, True, count=30, wait=0.5)
-        assert result, "the event manager stand-in did not create its socket"
-
-        r2.vtysh_cmd(
-            "configure terminal\nnhrp event socket {}".format(EVMGR_SOCKET),
-            daemon="nhrpd",
-        )
-
-        _, result = topotest.run_and_expect(
-            lambda: _events_have("connected"), True, count=30, wait=0.5
-        )
-        assert result, "nhrpd on r2 did not connect to the event socket"
-
         # The existing binding of r1 is only refreshed by a registration.
         # Drop it, so that the next registration creates a new one.
         r2.vtysh_cmd("clear ip nhrp cache", daemon="nhrpd")
         _, result = topotest.run_and_expect(
-            lambda: _events_have("event=authorize-binding"), True, count=40, wait=0.5
+            lambda: "event=authorize-binding" in _read_file(events),
+            True,
+            count=40,
+            wait=0.5,
         )
         assert result, "r2 did not ask the event manager to authorize a binding"
 
         log, problems = _restart_nhrpd("r2", "restart-hub-pending-binding")
     finally:
-        # No effect on the restarted nhrpd, which has no event socket
-        r2.vtysh_cmd("configure terminal\nno nhrp event socket", daemon="nhrpd")
-        listener.terminate()
-        listener.wait()
-        tgen.net["r2"].cmd("rm -f {}".format(EVMGR_SOCKET))
+        # "no nhrp event socket" has no effect on the restarted nhrpd,
+        # which has no event socket
+        _stop_evmgr(listener)
 
     _assert_detached(log, "10.1.1.100", problems)
 
     _check_converged("after the restart of nhrpd on r2 (pending binding)")
+
+
+def test_nhrp_late_event_answer():
+    """Let the event manager answer for a binding that is no longer pending.
+
+    r1 registers with another MTU, so r2 asks the event manager to authorize
+    a new binding, while the current binding stays in use.  The stand-in
+    holds its answers back.  r1 then registers with the old MTU again: r2
+    drops the pending binding and refreshes the current one.  Only now the
+    stand-in answers "accept".
+
+    nhrpd has to ignore these answers.  If the cache entry still had its
+    request registered, the last answer would copy the dropped (empty)
+    binding over the current one, and r2 would lose r1 until the next
+    registration.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+    events = os.path.join(tgen.logdir, "r2", "nhrp-evmgr-late-events.txt")
+    hold = os.path.join(tgen.logdir, "r2", "nhrp-evmgr-hold")
+
+    def _r2_logged(text, offsets):
+        _, result = topotest.run_and_expect(
+            lambda: text in _nhrpd_log_since(offsets), True, count=30, wait=0.5
+        )
+        return result
+
+    listener = _start_evmgr(events, hold)
+    try:
+        r2.vtysh_cmd("debug nhrp common", daemon="nhrpd")
+        r2.vtysh_cmd("debug nhrp event", daemon="nhrpd")
+
+        # Start right after a refresh: the current binding of r1 on r2 then
+        # lasts for the holdtime (10 s), which the steps up to the next
+        # refresh must not exceed.
+        offsets = _nhrpd_log_offsets("r2")
+        result = _r2_logged("cache: same type", offsets)
+        assert result, "r2 logged no refresh of the binding of r1"
+
+        # nhrpd registers again at once when the MTU changes
+        r1.vtysh_cmd(
+            "configure terminal\ninterface r1-gre0\nip nhrp mtu 1300", daemon="nhrpd"
+        )
+        _, result = topotest.run_and_expect(
+            lambda: "event=authorize-binding" in _read_file(events),
+            True,
+            count=30,
+            wait=0.5,
+        )
+        assert result, "r2 did not ask the event manager to authorize a binding"
+
+        # No refresh can be logged between the event and here: a
+        # registration with the other MTU does not match the current binding.
+        offsets = _nhrpd_log_offsets("r2")
+        r1.vtysh_cmd(
+            "configure terminal\ninterface r1-gre0\nno ip nhrp mtu", daemon="nhrpd"
+        )
+        result = _r2_logged("cache: same type", offsets)
+        assert result, "r2 did not refresh the current binding of r1"
+
+        asked = _read_file(events)
+        eventids = re.findall(r"^eventid=(\d+)$", asked, re.MULTILINE)
+        assert eventids, "no event id in what the event manager received"
+        assert (
+            "old_type=dynamic" in asked
+        ), "r2 had no current binding of r1 while the new one was pending"
+
+        offsets = _nhrpd_log_offsets("r2")
+        os.unlink(hold)
+        last = eventids[-1]
+        result = _r2_logged(
+            "evmgr: received: eventid={} result=accept".format(last), offsets
+        )
+        assert result, "nhrpd on r2 did not get the answer for event {}".format(last)
+
+        # The answers arrive together; give nhrpd time to log all of them
+        time.sleep(1)
+        log = _nhrpd_log_since(offsets)
+        assert (
+            "cache: r2-gre0 10.255.255.1: accept" not in log
+        ), "nhrpd on r2 used an answer for a binding that was no longer pending"
+    finally:
+        r1.vtysh_cmd(
+            "configure terminal\ninterface r1-gre0\nno ip nhrp mtu", daemon="nhrpd"
+        )
+        _stop_evmgr(listener)
+        if os.path.exists(hold):
+            os.unlink(hold)
+        r2.vtysh_cmd("no debug nhrp event", daemon="nhrpd")
+        r2.vtysh_cmd("no debug nhrp common", daemon="nhrpd")
+
+    _check_converged("after the late answers of the event manager")
 
 
 def test_nhrp_vrf_source_reconnect():
