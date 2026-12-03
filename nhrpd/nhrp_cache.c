@@ -307,6 +307,8 @@ static void nhrp_cache_peer_notifier(struct notifier_block *n,
 static void nhrp_cache_reset_new(struct nhrp_cache *c)
 {
 	event_cancel(&c->t_auth);
+	/* A late answer of the event manager must not find this entry */
+	nhrp_reqid_free(&nhrp_event_reqid, &c->eventid);
 	if (notifier_list_anywhere(&c->newpeer_notifier))
 		nhrp_peer_notify_del(c->new.peer, &c->newpeer_notifier);
 	nhrp_peer_unref(c->new.peer);
