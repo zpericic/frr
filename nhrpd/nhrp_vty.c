@@ -1240,7 +1240,10 @@ static int interface_config_write(struct vty *vty)
 
 			auth = (struct nhrp_cisco_authentication_extension *)
 				       nifp->auth_token->buf;
-			vty_out(vty, " %s nhrp authentication %s\n", aficmd, auth->secret);
+			/* The secret is stored without a terminating NUL */
+			vty_out(vty, " %s nhrp authentication %.*s\n", aficmd,
+				(int)(zbuf_size(nifp->auth_token) - sizeof(auth->type)),
+				auth->secret);
 		}
 
 		for (afi = 0; afi < AFI_MAX; afi++) {
