@@ -21,6 +21,7 @@ it simulates a reconnect.
 
 import glob
 import os
+import re
 import shutil
 import sys
 import json
@@ -63,6 +64,9 @@ SRC_VRF = "r1-wan"
 
 # VRF the tunnel is moved into in test_nhrp_vrf_tunnel_source_deleted
 TUN_VRF = "r1-tun"
+
+# Unix socket of the event manager stand-in on r2 (evmgr_listener.py)
+EVMGR_SOCKET = "/var/run/frr/nhrp-evmgr.sock"
 
 # r2's cache once the registration of r1 has expired
 R2_CACHE_WITHOUT_R1 = {
@@ -227,6 +231,21 @@ def _nhrpd_pid(rname):
     return int(out) if out.isdigit() else 0
 
 
+def _nhrpd_interface_config(rname, ifname):
+    """The "interface ifname" stanza of the router's nhrpd.conf, as a string."""
+    stanza = []
+    with open(os.path.join(CWD, rname, "nhrpd.conf")) as conf:
+        for line in conf.read().splitlines():
+            if line.strip() == "interface {}".format(ifname):
+                stanza = [line]
+            elif stanza:
+                stanza.append(line)
+                if line.strip() == "exit":
+                    break
+    assert stanza, "no interface {} in {}/nhrpd.conf".format(ifname, rname)
+    return "\n".join(stanza)
+
+
 def _nhrpd_log_offsets(rname):
     """Current sizes of the router's nhrpd log files, for _nhrpd_log_since()."""
     rundir = os.path.join(get_topogen().logdir, rname)
@@ -307,6 +326,16 @@ def _restart_nhrpd(rname, tag):
         problems.append("nhrpd did not start again")
 
     return log, problems
+
+
+def _assert_detached(log, nbma, problems):
+    """Check a _restart_nhrpd() result: clean exit, and the peer got detached."""
+    assert not problems, "\n".join(problems)
+
+    detached = re.search(
+        r"Detaching peer ref:\d+ remote:{} ".format(re.escape(nbma)), log
+    )
+    assert detached, "nhrpd did not detach peer {} while shutting down".format(nbma)
 
 
 def setup_module(mod):
@@ -670,6 +699,211 @@ def test_nhrp_rapid_flap():
     assert result is None, '"r2" NHRP cache mismatch after rapid flap'
 
     check_ping("r1", "10.255.255.2", True, 15, 1)
+
+
+def test_nhrp_restart_spoke():
+    """Stop nhrpd on the spoke with SIGTERM while it is registered.
+
+    The NHS cache entry still holds the peer of the hub when
+    nhrp_nhs_terminate() frees the peer hash of r1-gre0.  The peer has to be
+    detached there and freed later with the cache entry, without a leak.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    log, problems = _restart_nhrpd("r1", "restart-spoke")
+    _assert_detached(log, "10.1.1.2", problems)
+
+    _check_converged("after the restart of nhrpd on r1")
+
+
+def test_nhrp_restart_hub():
+    """Stop nhrpd on the hub with SIGTERM while the spoke is registered.
+
+    Here the dynamic cache entry of r1 holds the peer.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    log, problems = _restart_nhrpd("r2", "restart-hub")
+    _assert_detached(log, "10.1.1.100", problems)
+
+    _check_converged("after the restart of nhrpd on r2")
+
+
+def test_nhrp_remove_tunnel_interface():
+    """Remove the configured tunnel interface from nhrpd and add it again.
+
+    "no interface" is accepted once the kernel device is gone.  It frees the
+    interface in nhrpd while the NHS registration still holds a peer, which
+    is the only way to run the interface delete hook with a peer at run time.
+    Only nhrpd gets the command; zebra keeps its configuration of r1-gre0.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    pid = _nhrpd_pid("r1")
+    assert pid, "r1: nhrpd is not running"
+
+    # The delete hook of nhrpd logs "Deleted interface (name)"
+    r1.vtysh_cmd("debug nhrp interface", daemon="nhrpd")
+    offsets = _nhrpd_log_offsets("r1")
+
+    logger.info("Deleting r1-gre0")
+    tgen.net["r1"].cmd("ip tunnel del r1-gre0")
+
+    # nhrpd has seen the deletion once the local cache entry is gone
+    result = _check_nhrp_cache_inline(
+        r1, {"attr": {"entriesCount": 0}}, count=40, wait=0.5
+    )
+    assert result is None, '"r1" NHRP cache not empty after the tunnel deletion'
+
+    # Sent again if the log line is not there yet; harmless once the
+    # interface is gone.
+    def _interface_removed():
+        r1.vtysh_cmd("configure terminal\nno interface r1-gre0", daemon="nhrpd")
+        return "Deleted interface (r1-gre0)" in _nhrpd_log_since(offsets)
+
+    _, result = topotest.run_and_expect(_interface_removed, True, count=15, wait=1)
+    assert result, "nhrpd did not delete interface r1-gre0 on 'no interface'"
+
+    assert tgen.net["r1"].pid_exists(pid), "nhrpd died on 'no interface r1-gre0'"
+    assert _nhrpd_pid("r1") == pid, "nhrpd was restarted, expected the same process"
+    r1.vtysh_cmd("no debug nhrp interface", daemon="nhrpd")
+
+    logger.info("Configuring r1-gre0 in nhrpd again and recreating the tunnel")
+    r1.vtysh_cmd(
+        "configure terminal\n{}".format(_nhrpd_interface_config("r1", "r1-gre0")),
+        daemon="nhrpd",
+    )
+    tgen.net["r1"].cmd(
+        "ip tunnel add r1-gre0 mode gre ttl 64 key 42"
+        " dev r1-ppp0 local 10.1.1.100 remote 0.0.0.0"
+    )
+    shutdown_bringup_interface_in_kernel(tgen, "r1", "r1-gre0", True)
+
+    _check_converged("after r1-gre0 was removed from nhrpd and added again")
+
+    assert _nhrpd_pid("r1") == pid, "nhrpd did not survive the removal of r1-gre0"
+
+
+def test_nhrp_restart_protected_peer():
+    """Stop nhrpd while a cache entry holds a peer that waits for IPsec.
+
+    With "tunnel protection" and no IKE daemon a peer never comes online:
+    nhrpd asks for an IPsec connection (the request is dropped, the VICI
+    socket is not connected) and arms the peer timers.  A static map entry
+    holds such a peer, so it is detached with its timers armed.
+
+    Protection and map entry are not saved; the restarted nhrpd runs the
+    original configuration again.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    # Protection first: a map entry added before it would be dropped when
+    # its peer goes offline.
+    r1.vtysh_cmd(
+        "configure terminal\n"
+        "interface r1-gre0\n"
+        "tunnel protection vici profile no-such-profile\n"
+        "ip nhrp map 10.255.255.3 10.1.1.3\n",
+        daemon="nhrpd",
+    )
+
+    expected = {
+        "table": [
+            {
+                "interface": "r1-gre0",
+                "type": "static",
+                "protocol": "10.255.255.3",
+                "nbma": "10.1.1.3",
+            }
+        ],
+    }
+    result = _check_nhrp_cache_inline(r1, expected, count=30, wait=0.5)
+    assert result is None, '"r1" has no static cache entry for 10.255.255.3'
+
+    log, problems = _restart_nhrpd("r1", "restart-protected-peer")
+    _assert_detached(log, "10.1.1.3", problems)
+
+    _check_converged("after the restart of nhrpd on r1 (protected peer)")
+
+
+def test_nhrp_restart_hub_pending_binding():
+    """Stop nhrpd on the hub while the binding of the spoke is not authorized.
+
+    With "nhrp event socket" a new binding is accepted only after the event
+    manager has answered.  The stand-in used here never answers, and r1
+    renews its registration every few seconds, so r2 keeps a cache entry
+    whose new peer is pending: the entry holds a reference to the peer and is
+    subscribed to it (newpeer_notifier).  nhrpd has to leave both when it
+    frees the entry at shutdown; otherwise the peer is never freed.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+    events = os.path.join(tgen.logdir, "r2", "nhrp-evmgr-events.txt")
+    if os.path.exists(events):
+        os.unlink(events)
+
+    def _events_have(text):
+        if not os.path.exists(events):
+            return False
+        with open(events, errors="replace") as f:
+            return text in f.read()
+
+    def _socket_exists():
+        out = tgen.net["r2"].cmd(
+            "test -S {} && echo yes || echo no".format(EVMGR_SOCKET)
+        )
+        return "yes" in out
+
+    listener = tgen.net["r2"].popen(
+        ["python3", os.path.join(CWD, "evmgr_listener.py"), EVMGR_SOCKET, events]
+    )
+    try:
+        _, result = topotest.run_and_expect(_socket_exists, True, count=30, wait=0.5)
+        assert result, "the event manager stand-in did not create its socket"
+
+        r2.vtysh_cmd(
+            "configure terminal\nnhrp event socket {}".format(EVMGR_SOCKET),
+            daemon="nhrpd",
+        )
+
+        _, result = topotest.run_and_expect(
+            lambda: _events_have("connected"), True, count=30, wait=0.5
+        )
+        assert result, "nhrpd on r2 did not connect to the event socket"
+
+        # The existing binding of r1 is only refreshed by a registration.
+        # Drop it, so that the next registration creates a new one.
+        r2.vtysh_cmd("clear ip nhrp cache", daemon="nhrpd")
+        _, result = topotest.run_and_expect(
+            lambda: _events_have("event=authorize-binding"), True, count=40, wait=0.5
+        )
+        assert result, "r2 did not ask the event manager to authorize a binding"
+
+        log, problems = _restart_nhrpd("r2", "restart-hub-pending-binding")
+    finally:
+        # No effect on the restarted nhrpd, which has no event socket
+        r2.vtysh_cmd("configure terminal\nno nhrp event socket", daemon="nhrpd")
+        listener.terminate()
+        listener.wait()
+        tgen.net["r2"].cmd("rm -f {}".format(EVMGR_SOCKET))
+
+    _assert_detached(log, "10.1.1.100", problems)
+
+    _check_converged("after the restart of nhrpd on r2 (pending binding)")
 
 
 def test_nhrp_vrf_source_reconnect():
