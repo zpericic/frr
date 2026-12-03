@@ -35,7 +35,7 @@ static void nhrp_packet_debug(struct zbuf *zb, const char *dir);
 
 static void nhrp_peer_check_delete(struct nhrp_peer *p)
 {
-	struct nhrp_interface *nifp = p->ifp->info;
+	struct nhrp_interface *nifp;
 
 	if (p->ref || notifier_active(&p->notifier_list))
 		return;
@@ -45,9 +45,12 @@ static void nhrp_peer_check_delete(struct nhrp_peer *p)
 
 	event_cancel(&p->t_fallback);
 	event_cancel(&p->t_timer);
-	if (nifp->peer_hash)
+	/* A detached peer has left the hash and the interface already */
+	if (p->ifp) {
+		nifp = p->ifp->info;
 		hash_release(nifp->peer_hash, p);
-	nhrp_interface_notify_del(p->ifp, &p->ifp_notifier);
+		nhrp_interface_notify_del(p->ifp, &p->ifp_notifier);
+	}
 	nhrp_vc_notify_del(p->vc, &p->vc_notifier);
 	XFREE(MTYPE_NHRP_PEER, p);
 }
@@ -105,6 +108,10 @@ static void __nhrp_peer_check(struct nhrp_peer *p)
 static void nhrp_peer_vc_notify(struct notifier_block *n, unsigned long cmd)
 {
 	struct nhrp_peer *p = container_of(n, struct nhrp_peer, vc_notifier);
+
+	/* Detached from its interface, see nhrp_peer_detach() */
+	if (!p->ifp)
+		return;
 
 	switch (cmd) {
 	case NOTIFY_VC_IPSEC_CHANGED:
@@ -189,9 +196,26 @@ static void *nhrp_peer_create(void *data)
 	return p;
 }
 
-static void do_peer_hash_free(void *hb_data)
+/* Called for every peer that is still in the hash when the hash goes away.
+ * A peer is freed as soon as it has no reference and no subscriber, so each
+ * of these is still held by somebody and may outlive the interface. Cut every
+ * path that leads from the peer back to the interface.
+ *
+ * The VC subscription is kept: it is what keeps p->vc allocated, and the
+ * holders of the peer still read p->vc.
+ */
+static void nhrp_peer_detach(void *hb_data)
 {
 	struct nhrp_peer *p = (struct nhrp_peer *)hb_data;
+
+	debugf(NHRP_DEBUG_COMMON, "Detaching peer ref:%d remote:%pSU local:%pSU",
+	       p->ref, &p->vc->remote.nbma, &p->vc->local.nbma);
+
+	event_cancel(&p->t_fallback);
+	event_cancel(&p->t_timer);
+	nhrp_interface_notify_del(p->ifp, &p->ifp_notifier);
+	p->ifp = NULL;
+	p->online = p->requested = p->fallback_requested = 0;
 
 	nhrp_peer_check_delete(p);
 }
@@ -203,7 +227,7 @@ void nhrp_peer_interface_del(struct interface *ifp)
 	debugf(NHRP_DEBUG_COMMON, "Cleaning up undeleted peer entries (%lu)",
 	       nifp->peer_hash ? nifp->peer_hash->count : 0);
 
-	hash_clean_and_free(&nifp->peer_hash, do_peer_hash_free);
+	hash_clean_and_free(&nifp->peer_hash, nhrp_peer_detach);
 }
 
 struct nhrp_peer *nhrp_peer_get(struct interface *ifp,
@@ -296,12 +320,16 @@ int nhrp_peer_check(struct nhrp_peer *p, int establish)
 {
 	struct nhrp_vc *vc = p->vc;
 	struct interface *ifp = p->ifp;
-	struct nhrp_interface *nifp = ifp->info;
+	struct nhrp_interface *nifp;
 
 	if (p->online)
 		return 1;
 	if (!establish)
 		return 0;
+	/* Detached from its interface, see nhrp_peer_detach() */
+	if (!ifp)
+		return 0;
+	nifp = ifp->info;
 	if (p->requested)
 		return 0;
 	if (!nifp->ipsec_profile)

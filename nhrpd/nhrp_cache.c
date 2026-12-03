@@ -258,11 +258,11 @@ static void nhrp_cache_update_route(struct nhrp_cache *c)
 	} else {
 		/* debug the reason for peer check fail */
 		if (p) {
-			nifp = p->ifp->info;
+			nifp = p->ifp ? p->ifp->info : NULL;
 			debugf(NHRP_DEBUG_COMMON,
 			       "cache (peer check failed: online?%d requested?%d ipsec?%d)",
 			       p->online, p->requested,
-			       nifp->ipsec_profile ? 1 : 0);
+			       (nifp && nifp->ipsec_profile) ? 1 : 0);
 		} else
 			debugf(NHRP_DEBUG_COMMON,
 			       "cache (peer check failed: no p)");
@@ -352,8 +352,9 @@ static void nhrp_cache_authorize_binding(struct nhrp_reqid *r, void *arg)
 
 	if (arg && strcmp(arg, "accept") == 0) {
 		if (c->cur.peer) {
-			netlink_update_binding(c->cur.peer->ifp,
-					       &c->remote_addr, NULL);
+			if (c->cur.peer->ifp)
+				netlink_update_binding(c->cur.peer->ifp,
+						       &c->remote_addr, NULL);
 			nhrp_peer_notify_del(c->cur.peer, &c->peer_notifier);
 			nhrp_peer_unref(c->cur.peer);
 		}
@@ -376,7 +377,7 @@ static void nhrp_cache_authorize_binding(struct nhrp_reqid *r, void *arg)
 					    : "(no peer)"),
 			       &c->cur.remote_nbma_natoa);
 
-			if (c->cur.peer)
+			if (c->cur.peer && c->cur.peer->ifp)
 				netlink_update_binding(
 					c->cur.peer->ifp, &c->remote_addr,
 					&c->cur.remote_nbma_natoa);

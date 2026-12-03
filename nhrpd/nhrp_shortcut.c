@@ -427,6 +427,13 @@ static void nhrp_shortcut_send_resolution_req(struct nhrp_shortcut *s,
 	    != NHRP_ROUTE_NBMA_NEXTHOP)
 		return;
 
+	/* A peer detached from its interface is not a usable next hop */
+	ifp = peer->ifp;
+	if (!ifp) {
+		nhrp_peer_unref(peer);
+		return;
+	}
+
 	/*Retry interval for NHRP resolution request
 	 * will start at 1 second and will be doubled every time
 	 * another resolution request is sent, until it is
@@ -446,7 +453,6 @@ static void nhrp_shortcut_send_resolution_req(struct nhrp_shortcut *s,
 	if (s->type == NHRP_CACHE_INVALID || s->type == NHRP_CACHE_NEGATIVE)
 		s->type = NHRP_CACHE_INCOMPLETE;
 
-	ifp = peer->ifp;
 	nifp = ifp->info;
 
 	/* Create request */
